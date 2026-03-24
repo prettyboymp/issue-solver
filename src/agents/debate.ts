@@ -1,13 +1,13 @@
 import { GitHubIssue } from "../utils/github";
 
-export const PERSPECTIVES = [
+export const DEFAULT_PERSPECTIVES = [
   "security",
   "code quality",
   "architecture",
   "performance",
-] as const;
+];
 
-export type Perspective = (typeof PERSPECTIVES)[number];
+export type Perspective = string;
 
 export interface DebatePosition {
   agent: string;

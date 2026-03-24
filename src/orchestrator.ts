@@ -4,7 +4,7 @@ import { ArtifactStore } from "./utils/artifacts";
 import { buildResearchPrompt, RESEARCH_SYSTEM_PROMPT } from "./agents/research";
 import { buildPlanningPrompt, PLANNING_SYSTEM_PROMPT } from "./agents/planning";
 import {
-  PERSPECTIVES,
+  DEFAULT_PERSPECTIVES,
   Perspective,
   DebatePosition,
   DebateRound,
@@ -24,6 +24,7 @@ export interface SolverConfig {
   artifactRoot?: string;
   planCount: number;
   maxDebateRounds: number;
+  perspectives?: string[];
 }
 
 async function runAgent(opts: {
@@ -132,17 +133,20 @@ function tallyVotes(votes: number[]): number {
   return winner;
 }
 
-function assignPerspectives(planCount: number): Perspective[] {
+function assignPerspectives(planCount: number, perspectives: string[]): Perspective[] {
   // Assign perspectives to agents, cycling through if more plans than perspectives
   const assigned: Perspective[] = [];
   for (let i = 0; i < planCount; i++) {
-    assigned.push(PERSPECTIVES[i % PERSPECTIVES.length]);
+    assigned.push(perspectives[i % perspectives.length]);
   }
   return assigned;
 }
 
 export async function solve(config: SolverConfig): Promise<void> {
   const { repo, issueNumber, repoPath, artifactRoot, planCount, maxDebateRounds } = config;
+  const perspectives = config.perspectives && config.perspectives.length > 0
+    ? config.perspectives
+    : DEFAULT_PERSPECTIVES;
 
   const store = new ArtifactStore(repo, issueNumber, artifactRoot);
   console.log(`\nArtifacts: ${store.basePath}\n`);
@@ -229,7 +233,7 @@ export async function solve(config: SolverConfig): Promise<void> {
 
   // Step 3-4: Adversarial debate + consensus
   console.log(`Step 3: Adversarial debate (max ${maxDebateRounds} rounds)...`);
-  const perspectives = assignPerspectives(planCount);
+  const agentPerspectives = assignPerspectives(planCount, perspectives);
   const debateHistory: DebateRound[] = [];
   let chosenPlan: number | null = null;
 
@@ -243,7 +247,7 @@ export async function solve(config: SolverConfig): Promise<void> {
     }
 
     // Run all debate agents in parallel for this round
-    const roundPromises = perspectives.map((perspective, idx) => {
+    const roundPromises = agentPerspectives.map((perspective, idx) => {
       const planNum = idx + 1;
       const agentLabel = `debate-${planNum}-${perspective}`;
       return runAgent({
@@ -268,7 +272,7 @@ export async function solve(config: SolverConfig): Promise<void> {
       const parsed = parseDebateResponse(response);
       return {
         agent: `Agent ${idx + 1}`,
-        perspective: perspectives[idx],
+        perspective: agentPerspectives[idx],
         preferredPlan: parsed.preferredPlan,
         argument: parsed.argument,
       };
@@ -303,7 +307,7 @@ export async function solve(config: SolverConfig): Promise<void> {
   if (chosenPlan === null) {
     console.log(`  No consensus after ${maxDebateRounds} rounds. Voting...`);
 
-    const votePromises = perspectives.map((perspective, idx) => {
+    const votePromises = agentPerspectives.map((perspective, idx) => {
       return runAgent({
         prompt: buildVotePrompt(issue, plans, debateHistory),
         systemPrompt: buildDebateSystemPrompt(perspective, idx + 1),
@@ -317,7 +321,7 @@ export async function solve(config: SolverConfig): Promise<void> {
     const votes = voteResponses.map(parseVoteResponse);
 
     for (let i = 0; i < votes.length; i++) {
-      console.log(`    Agent ${i + 1} (${perspectives[i]}): Plan ${votes[i]}`);
+      console.log(`    Agent ${i + 1} (${agentPerspectives[i]}): Plan ${votes[i]}`);
     }
 
     chosenPlan = tallyVotes(votes);
