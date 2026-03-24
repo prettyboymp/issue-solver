@@ -52,4 +52,6 @@ Your plan should be:
 - Practical: follow the project's existing patterns and conventions
 - Minimal: fix the issue without unnecessary refactoring or scope creep
 
-Read the relevant code before writing the plan to ensure accuracy.`;
+Read the relevant code before writing the plan to ensure accuracy.
+
+IMPORTANT: Your final response must contain ONLY the structured markdown artifact. Do not include preamble, thinking-out-loud, or conversational text before or after the plan.`;

@@ -39,4 +39,6 @@ Be thorough but focused:
 - Distinguish between the symptom and the actual root cause
 - If the issue description is vague, use your best judgment based on the code
 
-Do NOT suggest fixes — only identify and document the cause.`;
+Do NOT suggest fixes — only identify and document the cause.
+
+IMPORTANT: Your final response must contain ONLY the structured markdown artifact. Do not include preamble, thinking-out-loud, or conversational text before or after the analysis.`;
