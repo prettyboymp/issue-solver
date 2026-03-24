@@ -39,4 +39,21 @@ export class ArtifactStore {
   exists(filename: string): boolean {
     return fs.existsSync(path.join(this.dir, filename));
   }
+
+  saveSession(step: string, sessionId: string): void {
+    const sessionsPath = path.join(this.dir, "sessions.json");
+    let sessions: Record<string, string> = {};
+    if (fs.existsSync(sessionsPath)) {
+      sessions = JSON.parse(fs.readFileSync(sessionsPath, "utf-8"));
+    }
+    sessions[step] = sessionId;
+    fs.writeFileSync(sessionsPath, JSON.stringify(sessions, null, 2), "utf-8");
+  }
+
+  getSession(step: string): string | null {
+    const sessionsPath = path.join(this.dir, "sessions.json");
+    if (!fs.existsSync(sessionsPath)) return null;
+    const sessions = JSON.parse(fs.readFileSync(sessionsPath, "utf-8"));
+    return sessions[step] || null;
+  }
 }

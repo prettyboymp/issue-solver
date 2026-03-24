@@ -2,8 +2,13 @@ import { GitHubIssue } from "../utils/github";
 
 export function buildPlanningPrompt(
   issue: GitHubIssue,
-  rootCause: string
+  rootCause: string,
+  framing?: string
 ): string {
+  const framingSection = framing
+    ? `\n## Solution Framing Analysis\n\nThe following analysis challenges the issue's proposed approach and may suggest alternatives. Consider this carefully when designing your plan — you are NOT required to follow the issue's requested solution if a better one exists.\n\n${framing}\n`
+    : "";
+
   return `Create a detailed implementation plan to fix the following GitHub issue.
 
 ## Issue #${issue.number}: ${issue.title}
@@ -13,11 +18,12 @@ ${issue.body}
 ## Root Cause Analysis
 
 ${rootCause}
-
+${framingSection}
 ## Instructions
 
-Based on the root cause analysis above, create a detailed plan for fixing this issue. The plan should be specific enough that another developer could implement it without ambiguity.
+Based on the root cause analysis${framing ? " and solution framing analysis" : ""} above, create a detailed plan for fixing this issue. The plan should be specific enough that another developer could implement it without ambiguity.
 
+${framing ? "IMPORTANT: Do NOT blindly follow the solution the issue requests. The framing analysis may have identified a more fundamental fix. Your plan should address the actual root cause in the most appropriate way, which may differ from what the issue asks for.\n" : ""}
 ## Output Format
 
 Respond with a structured plan in markdown:

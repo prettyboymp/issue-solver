@@ -3,6 +3,7 @@ import { GitHubIssue, fetchIssue } from "./utils/github";
 import { ArtifactStore } from "./utils/artifacts";
 import { buildResearchPrompt, RESEARCH_SYSTEM_PROMPT } from "./agents/research";
 import { buildPlanningPrompt, PLANNING_SYSTEM_PROMPT } from "./agents/planning";
+import { buildFramingPrompt, FRAMING_SYSTEM_PROMPT } from "./agents/framing";
 import {
   DEFAULT_PERSPECTIVES,
   Perspective,
@@ -25,29 +26,50 @@ export interface SolverConfig {
   planCount: number;
   maxDebateRounds: number;
   perspectives?: string[];
+  stopAfter?: string;
+  interactive?: string[];
+  feedback?: { step: string; message: string };
+}
+
+interface AgentResult {
+  result: string;
+  sessionId: string;
 }
 
 async function runAgent(opts: {
   prompt: string;
-  systemPrompt: string;
+  systemPrompt?: string;
   cwd: string;
   model?: string;
   label?: string;
-}): Promise<string> {
+  resume?: string;
+}): Promise<AgentResult> {
   let result = "";
+  let sessionId = "";
   const prefix = opts.label ? `  [${opts.label}]` : "  ";
+
+  const queryOpts: Record<string, unknown> = {
+    model: opts.model || "claude-sonnet-4-6",
+    cwd: opts.cwd,
+    allowedTools: ["Read", "Glob", "Grep", "Bash"],
+    maxTurns: 30,
+    permissionMode: "bypassPermissions",
+  };
+
+  if (opts.resume) {
+    queryOpts.resume = opts.resume;
+  }
+  if (opts.systemPrompt) {
+    queryOpts.systemPrompt = opts.systemPrompt;
+  }
 
   for await (const message of query({
     prompt: opts.prompt,
-    options: {
-      systemPrompt: opts.systemPrompt,
-      model: opts.model || "claude-sonnet-4-6",
-      cwd: opts.cwd,
-      allowedTools: ["Read", "Glob", "Grep", "Bash"],
-      maxTurns: 30,
-      permissionMode: "bypassPermissions",
-    },
+    options: queryOpts as Parameters<typeof query>[0]["options"],
   })) {
+    if (message.session_id) {
+      sessionId = message.session_id;
+    }
     if (message.type === "assistant") {
       for (const block of message.message.content) {
         if (block.type === "tool_use") {
@@ -71,7 +93,32 @@ async function runAgent(opts: {
     }
   }
 
-  return result;
+  return { result, sessionId };
+}
+
+const PAUSE_EXIT_CODE = 10;
+
+function wrapFeedback(feedback: string): string {
+  return `REVISION REQUEST
+
+The reviewer has provided feedback on your previous analysis. You must:
+1. Investigate the reviewer's points by reading relevant code
+2. Produce a COMPLETE, SELF-CONTAINED updated analysis that incorporates your new findings
+3. Your response must be the ENTIRE updated artifact in full — not a summary, not a conversational reply, not "nothing changed." Rewrite the whole analysis from scratch incorporating what you've learned.
+
+Reviewer feedback:
+${feedback}
+
+REMEMBER: Your response replaces the previous artifact entirely. Output the complete updated analysis in the same structured markdown format as before.`;
+}
+
+function pauseForFeedback(step: string, artifactPath: string): never {
+  console.log(`\n  Paused at "${step}" step — waiting for feedback.`);
+  console.log(`  Artifact: ${artifactPath}`);
+  console.log(`\n  To approve and continue: re-run the same command`);
+  console.log(`  To revise: re-run with --feedback ${step} "your feedback"`);
+  console.log(`  To redo from scratch: delete the artifact and re-run`);
+  return process.exit(PAUSE_EXIT_CODE);
 }
 
 function parseDebateResponse(response: string): {
@@ -143,10 +190,20 @@ function assignPerspectives(planCount: number, perspectives: string[]): Perspect
 }
 
 export async function solve(config: SolverConfig): Promise<void> {
-  const { repo, issueNumber, repoPath, artifactRoot, planCount, maxDebateRounds } = config;
+  const { repo, issueNumber, repoPath, artifactRoot, planCount, maxDebateRounds, stopAfter } = config;
+  const interactiveSteps = new Set(config.interactive || []);
   const perspectives = config.perspectives && config.perspectives.length > 0
     ? config.perspectives
     : DEFAULT_PERSPECTIVES;
+
+  const shouldStop = (step: string) => {
+    if (stopAfter === step) {
+      console.log(`\nStopped after "${step}" step.`);
+      console.log(`Artifacts saved to: ${store.basePath}`);
+      return true;
+    }
+    return false;
+  };
 
   const store = new ArtifactStore(repo, issueNumber, artifactRoot);
   console.log(`\nArtifacts: ${store.basePath}\n`);
@@ -172,42 +229,107 @@ export async function solve(config: SolverConfig): Promise<void> {
   // Step 1: Research root cause
   let rootCause: string;
   const existingRootCause = store.read("root-cause.md");
-  if (existingRootCause) {
+  if (config.feedback?.step === "research" && existingRootCause) {
+    console.log("Step 1: Revising root cause with feedback...");
+    const sessionId = store.getSession("research");
+    const agentResult = await runAgent({
+      prompt: wrapFeedback(config.feedback.message),
+      cwd: repoPath,
+      label: "research",
+      resume: sessionId || undefined,
+    });
+    rootCause = agentResult.result;
+    store.save("root-cause.md", rootCause);
+    store.saveSession("research", agentResult.sessionId);
+    console.log("  Root cause analysis updated.");
+    if (interactiveSteps.has("research")) {
+      pauseForFeedback("research", `${store.basePath}/root-cause.md`);
+    }
+  } else if (existingRootCause) {
     console.log("Step 1: Root cause analysis already exists, skipping.");
     rootCause = existingRootCause;
   } else {
     console.log("Step 1: Researching root cause...");
-    rootCause = await runAgent({
+    const agentResult = await runAgent({
       prompt: buildResearchPrompt(issue),
       systemPrompt: RESEARCH_SYSTEM_PROMPT,
       cwd: repoPath,
       label: "research",
     });
+    rootCause = agentResult.result;
     store.save("root-cause.md", rootCause);
+    store.saveSession("research", agentResult.sessionId);
     console.log("  Root cause analysis saved.");
+    if (interactiveSteps.has("research")) {
+      pauseForFeedback("research", `${store.basePath}/root-cause.md`);
+    }
   }
   console.log();
+  if (shouldStop("research")) return;
 
-  // Step 2: Generate plans
+  // Step 2: Solution framing — challenge the issue's proposed approach
+  let framing: string | undefined;
+  const existingFraming = store.read("framing.md");
+  if (config.feedback?.step === "framing" && existingFraming) {
+    console.log("Step 2: Revising solution framing with feedback...");
+    const sessionId = store.getSession("framing");
+    const agentResult = await runAgent({
+      prompt: wrapFeedback(config.feedback.message),
+      cwd: repoPath,
+      model: "claude-opus-4-6",
+      label: "framing",
+      resume: sessionId || undefined,
+    });
+    framing = agentResult.result;
+    store.save("framing.md", framing);
+    store.saveSession("framing", agentResult.sessionId);
+    console.log("  Solution framing updated.");
+    if (interactiveSteps.has("framing")) {
+      pauseForFeedback("framing", `${store.basePath}/framing.md`);
+    }
+  } else if (existingFraming) {
+    console.log("Step 2: Solution framing already exists, skipping.");
+    framing = existingFraming;
+  } else {
+    console.log("Step 2: Challenging the issue's proposed solution...");
+    const agentResult = await runAgent({
+      prompt: buildFramingPrompt(issue, rootCause),
+      systemPrompt: FRAMING_SYSTEM_PROMPT,
+      cwd: repoPath,
+      model: "claude-opus-4-6",
+      label: "framing",
+    });
+    framing = agentResult.result;
+    store.save("framing.md", framing);
+    store.saveSession("framing", agentResult.sessionId);
+    console.log("  Solution framing saved.");
+    if (interactiveSteps.has("framing")) {
+      pauseForFeedback("framing", `${store.basePath}/framing.md`);
+    }
+  }
+  console.log();
+  if (shouldStop("framing")) return;
+
+  // Step 3: Generate plans
   if (planCount === 1) {
     // Single plan mode (Phase 1 behavior)
-    console.log("Step 2: Generating implementation plan...");
-    const plan = await runAgent({
-      prompt: buildPlanningPrompt(issue, rootCause),
+    console.log("Step 3: Generating implementation plan...");
+    const planResult = await runAgent({
+      prompt: buildPlanningPrompt(issue, rootCause, framing),
       systemPrompt: PLANNING_SYSTEM_PROMPT,
       cwd: repoPath,
       label: "planning",
     });
-    store.save("plans/plan-1.md", plan);
-    store.save("final-plan.md", plan);
+    store.save("plans/plan-1.md", planResult.result);
+    store.save("final-plan.md", planResult.result);
     console.log("  Plan saved.\n");
     console.log("Done. (Single plan mode — no debate)");
     console.log(`\nAll artifacts saved to: ${store.basePath}`);
     return;
   }
 
-  console.log(`Step 2: Generating ${planCount} implementation plans in parallel...`);
-  const planPromises = [];
+  console.log(`Step 3: Generating ${planCount} implementation plans in parallel...`);
+  const planPromises: Promise<string>[] = [];
   for (let i = 1; i <= planCount; i++) {
     const existing = store.read(`plans/plan-${i}.md`);
     if (existing) {
@@ -216,11 +338,11 @@ export async function solve(config: SolverConfig): Promise<void> {
     } else {
       planPromises.push(
         runAgent({
-          prompt: buildPlanningPrompt(issue, rootCause),
+          prompt: buildPlanningPrompt(issue, rootCause, framing),
           systemPrompt: PLANNING_SYSTEM_PROMPT,
           cwd: repoPath,
           label: `plan-${i}`,
-        })
+        }).then((r) => r.result)
       );
     }
   }
@@ -230,9 +352,10 @@ export async function solve(config: SolverConfig): Promise<void> {
     store.save(`plans/plan-${i + 1}.md`, plans[i]);
   }
   console.log(`  ${planCount} plans generated.\n`);
+  if (shouldStop("plans")) return;
 
   // Step 3-4: Adversarial debate + consensus
-  console.log(`Step 3: Adversarial debate (max ${maxDebateRounds} rounds)...`);
+  console.log(`Step 4: Adversarial debate (max ${maxDebateRounds} rounds)...`);
   const agentPerspectives = assignPerspectives(planCount, perspectives);
   const debateHistory: DebateRound[] = [];
   let chosenPlan: number | null = null;
@@ -265,7 +388,8 @@ export async function solve(config: SolverConfig): Promise<void> {
       });
     });
 
-    const rawResponses = await Promise.all(roundPromises);
+    const rawResults = await Promise.all(roundPromises);
+    const rawResponses = rawResults.map((r) => r.result);
 
     // Parse responses into positions
     const positions: DebatePosition[] = rawResponses.map((response, idx) => {
@@ -317,8 +441,8 @@ export async function solve(config: SolverConfig): Promise<void> {
       });
     });
 
-    const voteResponses = await Promise.all(votePromises);
-    const votes = voteResponses.map(parseVoteResponse);
+    const voteResults = await Promise.all(votePromises);
+    const votes = voteResults.map((r) => parseVoteResponse(r.result));
 
     for (let i = 0; i < votes.length; i++) {
       console.log(`    Agent ${i + 1} (${agentPerspectives[i]}): Plan ${votes[i]}`);
@@ -329,27 +453,27 @@ export async function solve(config: SolverConfig): Promise<void> {
   }
 
   // Step 4: Generate consensus summary
-  console.log("Step 4: Generating consensus summary...");
-  const consensus = await runAgent({
+  console.log("Step 5: Generating consensus summary...");
+  const consensusResult = await runAgent({
     prompt: buildConsensusSummaryPrompt(issue, plans, debateHistory, chosenPlan),
     systemPrompt: CONSENSUS_SYSTEM_PROMPT,
     cwd: repoPath,
     model: "claude-sonnet-4-6",
     label: "consensus",
   });
-  store.save("debate/consensus.md", consensus);
+  store.save("debate/consensus.md", consensusResult.result);
   console.log("  Consensus summary saved.\n");
 
   // Step 5: Refine chosen plan
-  console.log("Step 5: Refining chosen plan...");
-  const refinedPlan = await runAgent({
-    prompt: buildRefinementPrompt(issue, rootCause, plans[chosenPlan - 1], consensus),
+  console.log("Step 6: Refining chosen plan...");
+  const refinedResult = await runAgent({
+    prompt: buildRefinementPrompt(issue, rootCause, plans[chosenPlan - 1], consensusResult.result),
     systemPrompt: REFINEMENT_SYSTEM_PROMPT,
     cwd: repoPath,
     model: "claude-opus-4-6",
     label: "refinement",
   });
-  store.save("final-plan.md", refinedPlan);
+  store.save("final-plan.md", refinedResult.result);
   console.log("  Final plan saved.\n");
 
   console.log("Done.");
