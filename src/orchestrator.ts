@@ -121,72 +121,101 @@ function pauseForFeedback(step: string, artifactPath: string): never {
   return process.exit(PAUSE_EXIT_CODE);
 }
 
+type DebateOutcome =
+  | { type: "plan"; plan: number }
+  | { type: "synthesis"; elements: string }
+  | { type: "none"; reason: string };
+
 function parseDebateResponse(response: string): {
-  preferredPlan: number;
+  preferredPlan: number | "none" | "synthesis";
   argument: string;
+  synthesisElements?: string;
   confidence: number;
 } {
   try {
-    // Strip markdown fencing if present
     const cleaned = response.replace(/```(?:json)?\s*/g, "").replace(/```\s*/g, "").trim();
     const parsed = JSON.parse(cleaned);
     return {
       preferredPlan: parsed.preferredPlan,
       argument: parsed.argument || "",
+      synthesisElements: parsed.synthesisElements || undefined,
       confidence: parsed.confidence || 5,
     };
   } catch {
-    // If JSON parsing fails, try to extract the plan number from the text
     const planMatch = response.match(/preferredPlan["\s:]+(\d+)/);
+    const noneMatch = response.match(/preferredPlan["\s:]+["']none["']/);
+    const synthMatch = response.match(/preferredPlan["\s:]+["']synthesis["']/);
     return {
-      preferredPlan: planMatch ? parseInt(planMatch[1], 10) : 1,
+      preferredPlan: noneMatch ? "none" : synthMatch ? "synthesis" : planMatch ? parseInt(planMatch[1], 10) : 1,
       argument: response,
       confidence: 5,
     };
   }
 }
 
-function parseVoteResponse(response: string): number {
+function parseVoteResponse(response: string): { plan: number | "none" | "synthesis"; synthesisElements?: string } {
   try {
     const cleaned = response.replace(/```(?:json)?\s*/g, "").replace(/```\s*/g, "").trim();
     const parsed = JSON.parse(cleaned);
-    return parsed.preferredPlan;
+    return {
+      plan: parsed.preferredPlan,
+      synthesisElements: parsed.synthesisElements || undefined,
+    };
   } catch {
     const planMatch = response.match(/preferredPlan["\s:]+(\d+)/);
-    return planMatch ? parseInt(planMatch[1], 10) : 1;
+    return { plan: planMatch ? parseInt(planMatch[1], 10) : 1 };
   }
 }
 
-function checkConvergence(positions: DebatePosition[]): number | null {
+function checkConvergence(positions: DebatePosition[]): DebateOutcome | null {
   if (positions.length === 0) return null;
-  const firstPlan = positions[0].preferredPlan;
-  const allAgree = positions.every((p) => p.preferredPlan === firstPlan);
-  return allAgree ? firstPlan : null;
+  const first = positions[0].preferredPlan;
+  const allAgree = positions.every((p) => p.preferredPlan === first);
+  if (!allAgree) return null;
+
+  if (first === "none") {
+    const reasons = positions.map((p) => `${p.perspective}: ${p.argument}`).join("\n");
+    return { type: "none", reason: reasons };
+  }
+  if (first === "synthesis") {
+    const elements = positions
+      .map((p) => p.synthesisElements)
+      .filter(Boolean)
+      .join("\n\n");
+    return { type: "synthesis", elements };
+  }
+  return { type: "plan", plan: first as number };
 }
 
-function tallyVotes(votes: number[]): number {
-  const counts: Record<number, number> = {};
+function tallyVotes(votes: { plan: number | "none" | "synthesis"; synthesisElements?: string }[]): DebateOutcome {
+  const counts: Record<string, number> = {};
   for (const vote of votes) {
-    counts[vote] = (counts[vote] || 0) + 1;
+    const key = String(vote.plan);
+    counts[key] = (counts[key] || 0) + 1;
   }
+
   let maxCount = 0;
-  let winner = votes[0];
-  for (const [plan, count] of Object.entries(counts)) {
+  let winnerKey = String(votes[0].plan);
+  for (const [key, count] of Object.entries(counts)) {
     if (count > maxCount) {
       maxCount = count;
-      winner = parseInt(plan, 10);
+      winnerKey = key;
     }
   }
-  return winner;
-}
 
-function assignPerspectives(planCount: number, perspectives: string[]): Perspective[] {
-  // Assign perspectives to agents, cycling through if more plans than perspectives
-  const assigned: Perspective[] = [];
-  for (let i = 0; i < planCount; i++) {
-    assigned.push(perspectives[i % perspectives.length]);
+  if (winnerKey === "none") {
+    const reasons = votes.filter((v) => v.plan === "none").map((v) => v.synthesisElements || "").join("\n");
+    return { type: "none", reason: reasons || "All plans rejected by majority vote." };
   }
-  return assigned;
+  if (winnerKey === "synthesis") {
+    const elements = votes
+      .filter((v) => v.plan === "synthesis")
+      .map((v) => v.synthesisElements)
+      .filter(Boolean)
+      .join("\n\n");
+    return { type: "synthesis", elements };
+  }
+  return { type: "plan", plan: parseInt(winnerKey, 10) };
 }
 
 export async function solve(config: SolverConfig): Promise<void> {
@@ -311,24 +340,7 @@ export async function solve(config: SolverConfig): Promise<void> {
   if (shouldStop("framing")) return;
 
   // Step 3: Generate plans
-  if (planCount === 1) {
-    // Single plan mode (Phase 1 behavior)
-    console.log("Step 3: Generating implementation plan...");
-    const planResult = await runAgent({
-      prompt: buildPlanningPrompt(issue, rootCause, framing),
-      systemPrompt: PLANNING_SYSTEM_PROMPT,
-      cwd: repoPath,
-      label: "planning",
-    });
-    store.save("plans/plan-1.md", planResult.result);
-    store.save("final-plan.md", planResult.result);
-    console.log("  Plan saved.\n");
-    console.log("Done. (Single plan mode — no debate)");
-    console.log(`\nAll artifacts saved to: ${store.basePath}`);
-    return;
-  }
-
-  console.log(`Step 3: Generating ${planCount} implementation plans in parallel...`);
+  console.log(`Step 3: Generating ${planCount} plan${planCount > 1 ? "s" : ""} ${planCount > 1 ? "in parallel" : ""}...`);
   const planPromises: Promise<string>[] = [];
   for (let i = 1; i <= planCount; i++) {
     const existing = store.read(`plans/plan-${i}.md`);
@@ -354,11 +366,12 @@ export async function solve(config: SolverConfig): Promise<void> {
   console.log(`  ${planCount} plans generated.\n`);
   if (shouldStop("plans")) return;
 
-  // Step 3-4: Adversarial debate + consensus
+  // Step 4: Adversarial debate
   console.log(`Step 4: Adversarial debate (max ${maxDebateRounds} rounds)...`);
-  const agentPerspectives = assignPerspectives(planCount, perspectives);
+  console.log(`  Perspectives: ${perspectives.join(", ")}`);
+  console.log(`  Plans: ${planCount}`);
   const debateHistory: DebateRound[] = [];
-  let chosenPlan: number | null = null;
+  let outcome: DebateOutcome | null = null;
 
   for (let round = 1; round <= maxDebateRounds; round++) {
     console.log(`  Round ${round}...`);
@@ -369,10 +382,9 @@ export async function solve(config: SolverConfig): Promise<void> {
       console.log("    Escalating to Opus for deeper analysis.");
     }
 
-    // Run all debate agents in parallel for this round
-    const roundPromises = agentPerspectives.map((perspective, idx) => {
-      const planNum = idx + 1;
-      const agentLabel = `debate-${planNum}-${perspective}`;
+    // Run one agent per perspective (independent of plan count)
+    const roundPromises = perspectives.map((perspective, idx) => {
+      const agentLabel = `debate-${perspective}`;
       return runAgent({
         prompt: buildDebateRoundPrompt(
           issue,
@@ -381,7 +393,7 @@ export async function solve(config: SolverConfig): Promise<void> {
           debateHistory,
           perspective
         ),
-        systemPrompt: buildDebateSystemPrompt(perspective, planNum),
+        systemPrompt: buildDebateSystemPrompt(perspective),
         cwd: repoPath,
         model,
         label: agentLabel,
@@ -396,9 +408,10 @@ export async function solve(config: SolverConfig): Promise<void> {
       const parsed = parseDebateResponse(response);
       return {
         agent: `Agent ${idx + 1}`,
-        perspective: agentPerspectives[idx],
+        perspective: perspectives[idx],
         preferredPlan: parsed.preferredPlan,
         argument: parsed.argument,
+        synthesisElements: parsed.synthesisElements,
       };
     });
 
@@ -407,34 +420,45 @@ export async function solve(config: SolverConfig): Promise<void> {
 
     // Save round artifact
     const roundMd = positions
-      .map(
-        (p) =>
-          `## ${p.agent} (${p.perspective}) — Plan ${p.preferredPlan}\n\n${p.argument}`
-      )
+      .map((p) => {
+        const pref = p.preferredPlan === "none" ? "none (all rejected)" : p.preferredPlan === "synthesis" ? "synthesis" : `Plan ${p.preferredPlan}`;
+        let entry = `## ${p.agent} (${p.perspective}) — ${pref}\n\n${p.argument}`;
+        if (p.synthesisElements) {
+          entry += `\n\n**Synthesis proposal:** ${p.synthesisElements}`;
+        }
+        return entry;
+      })
       .join("\n\n---\n\n");
     store.save(`debate/round-${round}.md`, `# Debate Round ${round}\n\n${roundMd}`);
 
     // Log positions
     for (const p of positions) {
-      console.log(`    ${p.agent} (${p.perspective}): Plan ${p.preferredPlan}`);
+      const pref = p.preferredPlan === "none" ? "none" : p.preferredPlan === "synthesis" ? "synthesis" : `Plan ${p.preferredPlan}`;
+      console.log(`    ${p.agent} (${p.perspective}): ${pref}`);
     }
 
     // Check convergence
-    chosenPlan = checkConvergence(positions);
-    if (chosenPlan !== null) {
-      console.log(`  Consensus reached: Plan ${chosenPlan}\n`);
+    outcome = checkConvergence(positions);
+    if (outcome !== null) {
+      if (outcome.type === "plan") {
+        console.log(`  Consensus reached: Plan ${outcome.plan}\n`);
+      } else if (outcome.type === "synthesis") {
+        console.log(`  Consensus reached: Synthesis\n`);
+      } else {
+        console.log(`  Consensus reached: All plans rejected\n`);
+      }
       break;
     }
   }
 
   // If no consensus, vote
-  if (chosenPlan === null) {
+  if (outcome === null) {
     console.log(`  No consensus after ${maxDebateRounds} rounds. Voting...`);
 
-    const votePromises = agentPerspectives.map((perspective, idx) => {
+    const votePromises = perspectives.map((perspective, idx) => {
       return runAgent({
         prompt: buildVotePrompt(issue, plans, debateHistory),
-        systemPrompt: buildDebateSystemPrompt(perspective, idx + 1),
+        systemPrompt: buildDebateSystemPrompt(perspective),
         cwd: repoPath,
         model: "claude-opus-4-6",
         label: `vote-${idx + 1}`,
@@ -445,17 +469,35 @@ export async function solve(config: SolverConfig): Promise<void> {
     const votes = voteResults.map((r) => parseVoteResponse(r.result));
 
     for (let i = 0; i < votes.length; i++) {
-      console.log(`    Agent ${i + 1} (${agentPerspectives[i]}): Plan ${votes[i]}`);
+      const pref = votes[i].plan === "none" ? "none" : votes[i].plan === "synthesis" ? "synthesis" : `Plan ${votes[i].plan}`;
+      console.log(`    Agent ${i + 1} (${perspectives[i]}): ${pref}`);
     }
 
-    chosenPlan = tallyVotes(votes);
-    console.log(`  Vote result: Plan ${chosenPlan}\n`);
+    outcome = tallyVotes(votes);
+    if (outcome.type === "plan") {
+      console.log(`  Vote result: Plan ${outcome.plan}\n`);
+    } else if (outcome.type === "synthesis") {
+      console.log(`  Vote result: Synthesis\n`);
+    } else {
+      console.log(`  Vote result: All plans rejected\n`);
+    }
   }
 
-  // Step 4: Generate consensus summary
+  // Handle rejection — pause for user input
+  if (outcome.type === "none") {
+    console.log("  All plans were rejected by the debate agents.");
+    console.log("  Reason:\n");
+    console.log(`  ${outcome.reason.split("\n").join("\n  ")}`);
+    store.save("debate/consensus.md", `# Debate Outcome: All Plans Rejected\n\n${outcome.reason}`);
+    console.log(`\n  Artifacts saved to: ${store.basePath}`);
+    console.log("  Delete plans and re-run to try new approaches, or review the rejection reasons.");
+    return;
+  }
+
+  // Step 5: Generate consensus summary
   console.log("Step 5: Generating consensus summary...");
   const consensusResult = await runAgent({
-    prompt: buildConsensusSummaryPrompt(issue, plans, debateHistory, chosenPlan),
+    prompt: buildConsensusSummaryPrompt(issue, plans, debateHistory, outcome),
     systemPrompt: CONSENSUS_SYSTEM_PROMPT,
     cwd: repoPath,
     model: "claude-sonnet-4-6",
@@ -464,10 +506,17 @@ export async function solve(config: SolverConfig): Promise<void> {
   store.save("debate/consensus.md", consensusResult.result);
   console.log("  Consensus summary saved.\n");
 
-  // Step 5: Refine chosen plan
+  // Step 6: Refine chosen plan
   console.log("Step 6: Refining chosen plan...");
+  let planToRefine: string;
+  if (outcome.type === "plan") {
+    planToRefine = plans[outcome.plan - 1];
+  } else {
+    // Synthesis — the consensus document describes what to combine
+    planToRefine = `SYNTHESIS: The debate converged on combining elements from multiple plans.\n\n${outcome.elements}\n\nSee the consensus document for details on which elements to combine.`;
+  }
   const refinedResult = await runAgent({
-    prompt: buildRefinementPrompt(issue, rootCause, plans[chosenPlan - 1], consensusResult.result),
+    prompt: buildRefinementPrompt(issue, rootCause, planToRefine, consensusResult.result),
     systemPrompt: REFINEMENT_SYSTEM_PROMPT,
     cwd: repoPath,
     model: "claude-opus-4-6",

@@ -11,9 +11,9 @@ Given a GitHub issue, the tool runs through up to six phases:
 1. **Research** — A research agent explores the local codebase to identify the root cause, producing a structured analysis with evidence from the code.
 2. **Solution Framing** — An adversarial agent challenges the issue's proposed solution, separating the trigger (the concrete problem) from the request (the proposed fix). It looks for existing mechanisms, misconfigurations, or simpler fixes that might eliminate the need for the requested feature.
 3. **Plan Generation** — Multiple planning agents independently generate competing implementation plans in parallel, informed by both the root cause and the framing analysis.
-4. **Adversarial Debate** — Debate agents, each assigned a plan and a perspective, argue pros/cons across multiple rounds. Early rounds use Sonnet for fast exploration; later rounds escalate to Opus for deeper analysis.
-5. **Consensus** — Agents converge on a chosen plan. If consensus isn't reached within the round limit, agents cast a final vote. A summary documents the decision, key arguments, and why alternatives were rejected.
-6. **Refinement** — The chosen plan is refined by incorporating improvements identified during the debate.
+4. **Adversarial Debate** — One debate agent per perspective (independent of plan count) evaluates all plans. Agents can advocate for a plan, propose a synthesis combining the best elements of multiple plans, or reject all plans if none are viable. Early rounds use Sonnet; later rounds escalate to Opus.
+5. **Consensus** — Agents converge on an outcome: a specific plan, a synthesis, or rejection. If consensus isn't reached within the round limit, agents cast a final vote. A summary documents the decision, key arguments, and why alternatives were rejected.
+6. **Refinement** — The chosen plan (or synthesized approach) is refined by incorporating improvements identified during the debate.
 
 All artifacts are saved to a configurable directory for review or downstream consumption. If an artifact already exists (e.g., `root-cause.md`, individual plans), that step is skipped — allowing interrupted runs to resume without redoing work.
 
@@ -29,7 +29,7 @@ This enables a human-in-the-loop workflow where you can steer the research or ch
 
 ### Single Plan Mode
 
-Use `--plans 1` to skip the debate and generate a single plan directly.
+Use `--plans 1` for a single plan. The plan still goes through the debate step — each perspective agent reviews it, surfaces issues, and identifies improvements. Use `--plans 1 --stop-after plans` to skip the debate entirely.
 
 ## Usage
 
@@ -72,7 +72,7 @@ issue-solver --repo woocommerce/woocommerce --issue 123 --path ~/projects/woocom
 | `--repo` | Yes | GitHub repository (`owner/repo`) |
 | `--issue` | Yes | Issue number |
 | `--path` | Yes | Path to local clone of the repository |
-| `--plans` | No | Number of plans to generate, 1-4 (default: 3, use 1 to skip debate) |
+| `--plans` | No | Number of plans to generate, 1-4 (default: 3) |
 | `--max-rounds` | No | Max debate rounds before voting (default: 8) |
 | `--perspectives` | No | Comma-separated debate perspectives (default: security,code quality,architecture,performance) |
 | `--interactive` | No | Comma-separated steps to pause after for review (research, framing) |
@@ -108,7 +108,7 @@ The orchestrator (`src/orchestrator.ts`) coordinates sub-agents via the Claude A
 - **Research agent** — Investigates code paths, identifies root cause, documents evidence
 - **Framing agent** — Adversarially challenges the issue's proposed solution, looks for simpler alternatives
 - **Planning agents** — Create specific, minimal fix plans following project conventions
-- **Debate agents** — Each advocates for a plan from an assigned perspective, with the ability to concede when proven wrong
+- **Debate agents** — One per perspective, evaluates all plans independently. Can advocate for a plan, propose a synthesis, or reject all plans
 - **Consensus agent** — Summarizes the debate decision and rationale
 - **Refinement agent** — Produces the final plan incorporating debate improvements
 

@@ -12,8 +12,9 @@ export type Perspective = string;
 export interface DebatePosition {
   agent: string;
   perspective: Perspective;
-  preferredPlan: number;
+  preferredPlan: number | "none" | "synthesis";
   argument: string;
+  synthesisElements?: string;
 }
 
 export interface DebateRound {
@@ -22,27 +23,27 @@ export interface DebateRound {
 }
 
 export function buildDebateSystemPrompt(
-  perspective: Perspective,
-  assignedPlan: number
+  perspective: Perspective
 ): string {
   return `You are a senior software engineer participating in a structured debate about which implementation plan best fixes a bug. You have access to the codebase to verify claims.
 
 Your assigned perspective: **${perspective}**
-Your initially assigned plan: **Plan ${assignedPlan}**
 
 Your role:
-- Start as an advocate for Plan ${assignedPlan}, arguing for its strengths from a ${perspective} perspective
-- Critically evaluate all other plans from your perspective
-- You MUST concede if another debater proves your plan has a serious flaw that you cannot counter — do not be stubborn
-- Use codebase access to verify factual claims when needed
+- Evaluate ALL plans from a ${perspective} perspective — pick the one you think is best, or propose a synthesis
 - Be specific: reference actual code, functions, and patterns when making arguments
+- Use codebase access to verify factual claims when needed
+- You MUST change your position if another debater proves a serious flaw you cannot counter — do not be stubborn
+- You CAN propose a synthesis of good elements from multiple plans if no single plan is best overall
+- You CAN reject all plans if none are viable from your perspective — but you must explain what specific blocker makes them unworkable, not just "could be better"
 
 IMPORTANT: Your final response must be ONLY valid JSON matching this exact structure (no markdown fencing, no other text):
 {
-  "preferredPlan": <number>,
+  "preferredPlan": <number, or "none" if all plans are rejected, or "synthesis" if proposing a combination>,
   "argument": "<your argument for this round, including any concessions or rebuttals>",
+  "synthesisElements": "<if preferredPlan is 'synthesis', describe which elements from which plans should be combined and why — otherwise null>",
   "concessions": "<any points you now concede from your previous position, or null>",
-  "confidence": <1-10 how confident you are in your preferred plan>
+  "confidence": <1-10 how confident you are in your position>
 }`;
 }
 
@@ -59,13 +60,26 @@ export function buildDebateRoundPrompt(
 
   const roundHistory =
     previousRounds.length === 0
-      ? "This is the first round. Present your initial position."
+      ? "This is the first round. Present your initial evaluation of all plans."
       : previousRounds
           .map((round) => {
             const positions = round.positions
               .map(
-                (p) =>
-                  `**${p.agent} (${p.perspective})** — prefers Plan ${p.preferredPlan}:\n${p.argument}`
+                (p) => {
+                  let header = `**${p.agent} (${p.perspective})** — prefers `;
+                  if (p.preferredPlan === "none") {
+                    header += "none (all rejected)";
+                  } else if (p.preferredPlan === "synthesis") {
+                    header += "synthesis";
+                  } else {
+                    header += `Plan ${p.preferredPlan}`;
+                  }
+                  let body = `${header}:\n${p.argument}`;
+                  if (p.synthesisElements) {
+                    body += `\n\nSynthesis proposal: ${p.synthesisElements}`;
+                  }
+                  return body;
+                }
               )
               .join("\n\n");
             return `### Round ${round.roundNumber}\n\n${positions}`;
@@ -90,7 +104,12 @@ ${plansList}
 
 ${roundHistory}
 
-Respond with your position for this round, focusing on **${perspective}** concerns. Verify any factual claims by reading the codebase.`;
+Evaluate from your **${perspective}** perspective. You may:
+- Advocate for a single plan
+- Propose a synthesis combining the best elements of multiple plans
+- Reject all plans if none are viable (explain the specific blocker)
+
+Verify any factual claims by reading the codebase.`;
 }
 
 export function buildVotePrompt(
@@ -106,8 +125,10 @@ export function buildVotePrompt(
     .map((round) => {
       const positions = round.positions
         .map(
-          (p) =>
-            `**${p.agent} (${p.perspective})** — prefers Plan ${p.preferredPlan}:\n${p.argument}`
+          (p) => {
+            const pref = p.preferredPlan === "none" ? "none" : p.preferredPlan === "synthesis" ? "synthesis" : `Plan ${p.preferredPlan}`;
+            return `**${p.agent} (${p.perspective})** — prefers ${pref}:\n${p.argument}`;
+          }
         )
         .join("\n\n");
       return `### Round ${round.roundNumber}\n\n${positions}`;
@@ -128,8 +149,9 @@ ${roundHistory}
 
 IMPORTANT: Respond with ONLY valid JSON (no markdown fencing, no other text):
 {
-  "preferredPlan": <number>,
-  "reasoning": "<brief final reasoning for your choice>"
+  "preferredPlan": <number, or "none", or "synthesis">,
+  "reasoning": "<brief final reasoning for your choice>",
+  "synthesisElements": "<if synthesis, describe the combination — otherwise null>"
 }`;
 }
 
@@ -137,7 +159,7 @@ export function buildConsensusSummaryPrompt(
   issue: GitHubIssue,
   plans: string[],
   debateHistory: DebateRound[],
-  chosenPlan: number
+  outcome: { type: "plan"; plan: number } | { type: "synthesis"; elements: string } | { type: "none"; reason: string }
 ): string {
   const plansList = plans
     .map((p, i) => `## Plan ${i + 1}\n\n${p}`)
@@ -147,15 +169,26 @@ export function buildConsensusSummaryPrompt(
     .map((round) => {
       const positions = round.positions
         .map(
-          (p) =>
-            `**${p.agent} (${p.perspective})** — prefers Plan ${p.preferredPlan}:\n${p.argument}`
+          (p) => {
+            const pref = p.preferredPlan === "none" ? "none" : p.preferredPlan === "synthesis" ? "synthesis" : `Plan ${p.preferredPlan}`;
+            return `**${p.agent} (${p.perspective})** — prefers ${pref}:\n${p.argument}`;
+          }
         )
         .join("\n\n");
       return `### Round ${round.roundNumber}\n\n${positions}`;
     })
     .join("\n\n---\n\n");
 
-  return `Summarize the debate and document why Plan ${chosenPlan} was chosen.
+  let outcomeSection: string;
+  if (outcome.type === "plan") {
+    outcomeSection = `## Chosen Plan: Plan ${outcome.plan}`;
+  } else if (outcome.type === "synthesis") {
+    outcomeSection = `## Outcome: Synthesis\n\nThe debate converged on a synthesized approach combining elements from multiple plans:\n\n${outcome.elements}`;
+  } else {
+    outcomeSection = `## Outcome: All Plans Rejected\n\nThe debate concluded that none of the proposed plans are viable:\n\n${outcome.reason}`;
+  }
+
+  return `Summarize the debate and document the outcome.
 
 ## Issue #${issue.number}: ${issue.title}
 
@@ -167,21 +200,21 @@ ${plansList}
 
 ${roundHistory}
 
-## Chosen Plan: Plan ${chosenPlan}
+${outcomeSection}
 
 Write a consensus document in markdown covering:
 
 ### Decision
-Which plan was chosen and why.
+What was decided and why.
 
 ### Key Arguments
 The most impactful arguments that drove the decision.
 
 ### Rejected Alternatives
-For each rejected plan, the primary reason it was not chosen.
+For each rejected plan or approach, the primary reason it was not chosen.
 
 ### Improvements Identified
-Any improvements or concerns raised during debate that should be incorporated into the chosen plan.
+Any improvements or concerns raised during debate that should be incorporated.${outcome.type === "synthesis" ? "\n\n### Synthesis Details\nSpecifically which elements from which plans are combined and how they fit together." : ""}${outcome.type === "none" ? "\n\n### Blockers\nThe specific issues that make all plans unviable and what a viable plan would need to address." : ""}
 
 IMPORTANT: Output ONLY the markdown document. No preamble or conversational text.`;
 }

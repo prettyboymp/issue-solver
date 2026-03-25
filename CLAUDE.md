@@ -16,7 +16,7 @@ npm start              # node dist/index.js (needs args)
 node dist/index.js --repo owner/repo --issue 123 --path /local/repo/path
 
 # Options:
-#   --plans <1-4>           Number of plans (default: 3, use 1 to skip debate)
+#   --plans <1-4>           Number of plans (default: 3)
 #   --max-rounds <n>        Max debate rounds (default: 8)
 #   --perspectives <csv>    Debate perspectives (default: security,code quality,architecture,performance)
 #   --interactive <steps>   Pause for review after steps (research,framing)
@@ -35,7 +35,7 @@ No test suite exists yet.
 - **Research** (`research.ts`) — investigates root cause, outputs `root-cause.md`
 - **Framing** (`framing.ts`) — adversarially challenges the issue's proposed solution, outputs `framing.md`. Separates the trigger (concrete problem) from the request (proposed fix) and looks for simpler alternatives.
 - **Planning** (`planning.ts`) — generates implementation plans informed by root cause + framing (run in parallel when `planCount > 1`)
-- **Debate** (`debate.ts`) — adversarial multi-round debate where each agent advocates for a plan from an assigned perspective, then converges or votes
+- **Debate** (`debate.ts`) — one agent per perspective (decoupled from plan count), evaluates all plans. Can advocate, propose synthesis, or reject all plans. Converges or votes.
 
 **Model escalation**: Research/planning use Sonnet. Framing uses Opus. Debate rounds 1-2 use Sonnet, rounds 3+ escalate to Opus. Voting and refinement use Opus.
 
