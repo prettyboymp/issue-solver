@@ -9,6 +9,17 @@ export const DEFAULT_PERSPECTIVES = [
 
 export type Perspective = string;
 
+export type DebateOutcome =
+  | { type: "plan"; plan: number }
+  | { type: "synthesis"; elements: string }
+  | { type: "none"; reason: string };
+
+export function formatPreference(plan: number | "none" | "synthesis"): string {
+  if (plan === "none") return "none (all rejected)";
+  if (plan === "synthesis") return "synthesis";
+  return `Plan ${plan}`;
+}
+
 export interface DebatePosition {
   agent: string;
   perspective: Perspective;
@@ -66,15 +77,7 @@ export function buildDebateRoundPrompt(
             const positions = round.positions
               .map(
                 (p) => {
-                  let header = `**${p.agent} (${p.perspective})** — prefers `;
-                  if (p.preferredPlan === "none") {
-                    header += "none (all rejected)";
-                  } else if (p.preferredPlan === "synthesis") {
-                    header += "synthesis";
-                  } else {
-                    header += `Plan ${p.preferredPlan}`;
-                  }
-                  let body = `${header}:\n${p.argument}`;
+                  let body = `**${p.agent} (${p.perspective})** — prefers ${formatPreference(p.preferredPlan)}:\n${p.argument}`;
                   if (p.synthesisElements) {
                     body += `\n\nSynthesis proposal: ${p.synthesisElements}`;
                   }
@@ -126,8 +129,7 @@ export function buildVotePrompt(
       const positions = round.positions
         .map(
           (p) => {
-            const pref = p.preferredPlan === "none" ? "none" : p.preferredPlan === "synthesis" ? "synthesis" : `Plan ${p.preferredPlan}`;
-            return `**${p.agent} (${p.perspective})** — prefers ${pref}:\n${p.argument}`;
+            return `**${p.agent} (${p.perspective})** — prefers ${formatPreference(p.preferredPlan)}:\n${p.argument}`;
           }
         )
         .join("\n\n");
@@ -170,8 +172,7 @@ export function buildConsensusSummaryPrompt(
       const positions = round.positions
         .map(
           (p) => {
-            const pref = p.preferredPlan === "none" ? "none" : p.preferredPlan === "synthesis" ? "synthesis" : `Plan ${p.preferredPlan}`;
-            return `**${p.agent} (${p.perspective})** — prefers ${pref}:\n${p.argument}`;
+            return `**${p.agent} (${p.perspective})** — prefers ${formatPreference(p.preferredPlan)}:\n${p.argument}`;
           }
         )
         .join("\n\n");

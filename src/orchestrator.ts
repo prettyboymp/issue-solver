@@ -9,6 +9,8 @@ import {
   Perspective,
   DebatePosition,
   DebateRound,
+  DebateOutcome,
+  formatPreference,
   buildDebateSystemPrompt,
   buildDebateRoundPrompt,
   buildVotePrompt,
@@ -121,11 +123,6 @@ function pauseForFeedback(step: string, artifactPath: string): never {
   return process.exit(PAUSE_EXIT_CODE);
 }
 
-type DebateOutcome =
-  | { type: "plan"; plan: number }
-  | { type: "synthesis"; elements: string }
-  | { type: "none"; reason: string };
-
 function parseDebateResponse(response: string): {
   preferredPlan: number | "none" | "synthesis";
   argument: string;
@@ -163,7 +160,11 @@ function parseVoteResponse(response: string): { plan: number | "none" | "synthes
     };
   } catch {
     const planMatch = response.match(/preferredPlan["\s:]+(\d+)/);
-    return { plan: planMatch ? parseInt(planMatch[1], 10) : 1 };
+    const noneMatch = response.match(/preferredPlan["\s:]+["']none["']/);
+    const synthMatch = response.match(/preferredPlan["\s:]+["']synthesis["']/);
+    return {
+      plan: noneMatch ? "none" : synthMatch ? "synthesis" : planMatch ? parseInt(planMatch[1], 10) : 1,
+    };
   }
 }
 
@@ -421,7 +422,7 @@ export async function solve(config: SolverConfig): Promise<void> {
     // Save round artifact
     const roundMd = positions
       .map((p) => {
-        const pref = p.preferredPlan === "none" ? "none (all rejected)" : p.preferredPlan === "synthesis" ? "synthesis" : `Plan ${p.preferredPlan}`;
+        const pref = formatPreference(p.preferredPlan);
         let entry = `## ${p.agent} (${p.perspective}) — ${pref}\n\n${p.argument}`;
         if (p.synthesisElements) {
           entry += `\n\n**Synthesis proposal:** ${p.synthesisElements}`;
@@ -433,7 +434,7 @@ export async function solve(config: SolverConfig): Promise<void> {
 
     // Log positions
     for (const p of positions) {
-      const pref = p.preferredPlan === "none" ? "none" : p.preferredPlan === "synthesis" ? "synthesis" : `Plan ${p.preferredPlan}`;
+      const pref = formatPreference(p.preferredPlan);
       console.log(`    ${p.agent} (${p.perspective}): ${pref}`);
     }
 
@@ -469,7 +470,7 @@ export async function solve(config: SolverConfig): Promise<void> {
     const votes = voteResults.map((r) => parseVoteResponse(r.result));
 
     for (let i = 0; i < votes.length; i++) {
-      const pref = votes[i].plan === "none" ? "none" : votes[i].plan === "synthesis" ? "synthesis" : `Plan ${votes[i].plan}`;
+      const pref = formatPreference(votes[i].plan);
       console.log(`    Agent ${i + 1} (${perspectives[i]}): ${pref}`);
     }
 
